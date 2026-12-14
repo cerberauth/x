@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cerberauth/harnessx"
-	"github.com/cerberauth/harnessx/checkdef"
 	"github.com/cerberauth/reportx"
 	"github.com/cerberauth/x/reportx/harnessreport"
 )
@@ -46,9 +45,11 @@ func TestReporter_StampsCheckDefMetadata(t *testing.T) {
 		ToolVersion: "1.0.0",
 		Title:       "my-report",
 		Sinks:       []harnessreport.Sink{{Formatter: mFormatter, Writer: &buf}},
-		CheckDefs: map[harnessx.CheckID]checkdef.CheckDef{
-			"alg_none": {
-				Name:        "Algorithm None",
+		Checks: []harnessx.Check{{
+			ID:   "alg_none",
+			Name: "Algorithm None",
+			Findings: []harnessx.Finding{{
+				ID:          "jwt-alg-none",
 				Description: "alg=none accepted",
 				Link:        "https://example.com/alg-none",
 				CVSSVector:  "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
@@ -57,9 +58,8 @@ func TestReporter_StampsCheckDefMetadata(t *testing.T) {
 				OWASP:       "API2:2023",
 				CAPECID:     "CAPEC-31",
 				Tags:        []string{"jwt", "auth-bypass"},
-				Extra:       map[string]any{"cwe_top25_rank": 5},
-			},
-		},
+			}},
+		}},
 	})
 
 	r.OnScanStart(harnessx.Target{URL: "http://target.example"}, 1)
@@ -86,8 +86,8 @@ func TestReporter_StampsCheckDefMetadata(t *testing.T) {
 	assert.Equal(t, "API2:2023", f.OwaspTop10)
 	assert.Equal(t, 9.3, f.CVSS40Score)
 	assert.Equal(t, []string{"jwt", "auth-bypass"}, f.Tags)
-	assert.Equal(t, "CAPEC-31", f.Extra["capec_id"])
-	assert.Equal(t, "5", f.Extra["cwe_top25_rank"])
+	assert.Equal(t, "CAPEC-31", f.CAPECID)
+	assert.Equal(t, "jwt-alg-none", f.Extra["finding_id"])
 	assert.Equal(t, "http://target.example", mFormatter.report.Target)
 }
 
@@ -101,9 +101,7 @@ func TestReporter_BaselineCheckExcludedFromFindings(t *testing.T) {
 		Title:           "my-report",
 		Sinks:           []harnessreport.Sink{{Formatter: mFormatter, Writer: &buf}},
 		BaselineCheckID: "baseline",
-		CheckDefs: map[harnessx.CheckID]checkdef.CheckDef{
-			"no_verification": {Name: "no_verification"},
-		},
+		Checks:          []harnessx.Check{{ID: "no_verification", Name: "no_verification"}},
 	})
 
 	r.OnScanStart(harnessx.Target{URL: "http://target.example"}, 2)
@@ -128,13 +126,11 @@ func TestReporter_SkippedCheckDoesNotNeedOnCheckStart(t *testing.T) {
 		ToolVersion: "1.0.0",
 		Title:       "my-report",
 		Sinks:       []harnessreport.Sink{{Formatter: mFormatter, Writer: &buf}},
-		CheckDefs: map[harnessx.CheckID]checkdef.CheckDef{
-			"hmac_confusion": {Name: "HMAC Confusion"},
-		},
+		Checks:      []harnessx.Check{{ID: "hmac_confusion", Name: "HMAC Confusion"}},
 	})
 
 	// harnessx never calls OnCheckStart for skipped checks; the adapter
-	// must recover the name/metadata from CheckDefs alone.
+	// must recover the name/metadata from Checks alone.
 	r.OnCheckComplete(harnessx.Result{
 		CheckID:    "hmac_confusion",
 		Skipped:    true,
@@ -158,16 +154,18 @@ func TestReporter_ObservationsBecomeFindings(t *testing.T) {
 		ToolVersion: "1.0.0",
 		Title:       "my-report",
 		Sinks:       []harnessreport.Sink{{Formatter: mFormatter, Writer: &buf}},
-		CheckDefs: map[harnessx.CheckID]checkdef.CheckDef{
-			"idor": {
+		Checks: []harnessx.Check{{
+			ID: "idor",
+			Findings: []harnessx.Finding{{
+				ID:        "bola",
 				Link:      "https://example.com/idor",
 				CWEID:     "CWE-639",
 				OWASP:     "API1:2023",
 				CVSSScore: 8.1,
 				CAPECID:   "CAPEC-39",
 				Tags:      []string{"idor"},
-			},
-		},
+			}},
+		}},
 	})
 
 	r.OnCheckComplete(harnessx.Result{
@@ -193,7 +191,8 @@ func TestReporter_ObservationsBecomeFindings(t *testing.T) {
 	assert.Equal(t, "API1:2023", f.OwaspTop10)
 	assert.Equal(t, []string{"idor"}, f.Tags)
 	assert.Equal(t, []string{"https://example.com/idor"}, f.References)
-	assert.Equal(t, "CAPEC-39", f.Extra["capec_id"])
+	assert.Equal(t, "CAPEC-39", f.CAPECID)
+	assert.Equal(t, "bola", f.Extra["finding_id"])
 	assert.Equal(t, "42", f.Extra["resource_id"])
 	assert.False(t, f.Evidence.IsEmpty())
 }
@@ -271,4 +270,27 @@ func TestReporter_BaselineErrorIsRecorded(t *testing.T) {
 	assert.Equal(t, 1, mFormatter.report.Coverage.Errored)
 	require.Len(t, mFormatter.report.Errors, 1)
 	assert.Equal(t, "baseline", mFormatter.report.Errors[0].CheckID)
+}
+
+func TestReporter_CleanFindingsFromCoverage(t *testing.T) {
+	var buf bytes.Buffer
+	mFormatter := &mockFormatter{}
+	r := harnessreport.New(context.Background(), harnessreport.Config{
+		ToolName: "my-tool",
+		Sinks:    []harnessreport.Sink{{Formatter: mFormatter, Writer: &buf}},
+	})
+	r.OnScanComplete(harnessx.ScanSummary{Coverage: []harnessx.FindingCoverage{
+		{Finding: harnessx.Finding{ID: "jwt-alg-none", Name: "JWT None Algorithm", CWEID: "CWE-345"}, Status: harnessx.FindingClean, Checks: []harnessx.CheckID{"jwt.alg_none"}},
+		{Finding: harnessx.Finding{ID: "found"}, Status: harnessx.FindingFound},
+		{Finding: harnessx.Finding{ID: "covered"}, Status: harnessx.FindingCovered},
+		{Finding: harnessx.Finding{ID: "untested"}, Status: harnessx.FindingNotTested, Reason: harnessx.NotTestedOverBudget},
+	}})
+
+	require.NoError(t, r.Err())
+	require.Len(t, mFormatter.report.Findings, 1)
+	f := mFormatter.report.Findings[0]
+	assert.Equal(t, "jwt-alg-none", f.ID)
+	assert.Equal(t, "JWT None Algorithm", f.Title)
+	assert.Equal(t, reportx.StatusMitigated, f.Status)
+	assert.Equal(t, "jwt.alg_none", f.Extra["checks"])
 }

@@ -4,14 +4,14 @@
 package harnessreport
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/cerberauth/harnessx"
-	"github.com/cerberauth/harnessx/checkdef"
 	"github.com/cerberauth/reportx"
 	"github.com/cerberauth/reportx/enrich"
 	"github.com/cerberauth/reportx/evidence"
@@ -36,9 +36,9 @@ type Config struct {
 	// finding regardless of this flag.
 	ShowAllFindings bool
 
-	// CheckDefs supplies per-check metadata (name, CVSS, CWE, OWASP, link,
-	// description) that harnessx.Check itself doesn't carry.
-	CheckDefs map[harnessx.CheckID]checkdef.CheckDef
+	// Checks are the scan's checks, for their names and the classification
+	// of the findings they report.
+	Checks []harnessx.Check
 
 	// BaselineCheckID, if set, marks a check whose Result carries an int
 	// baseline status code rather than a finding; it's excluded from
@@ -54,16 +54,23 @@ type Reporter struct {
 
 	mu          sync.Mutex
 	target      string
-	results     []Result
+	results     []resolvedResult
+	clean       []reportx.Finding
 	obsFindings []reportx.Finding
 	scanErrors  []reportx.ScanError
 	coverage    reportx.Coverage
 	err         error
+
+	checks map[harnessx.CheckID]harnessx.Check
 }
 
 // New returns a Reporter ready to be registered via harnessx.WithReporters.
 func New(ctx context.Context, cfg Config) *Reporter {
-	return &Reporter{ctx: ctx, cfg: cfg}
+	checks := make(map[harnessx.CheckID]harnessx.Check, len(cfg.Checks))
+	for _, c := range cfg.Checks {
+		checks[c.ID] = c
+	}
+	return &Reporter{ctx: ctx, cfg: cfg, checks: checks}
 }
 
 func (r *Reporter) OnScanStart(target harnessx.Target, _ int) {
@@ -81,14 +88,11 @@ func (r *Reporter) OnCheckComplete(result harnessx.Result) {
 		return
 	}
 
-	def := r.cfg.CheckDefs[result.CheckID]
-
-	var obsFindings []reportx.Finding
-	for _, obs := range result.Observations {
-		obsFindings = append(obsFindings, findingFromObservation(obs, def))
-	}
-
+	check := r.checks[result.CheckID]
 	pr, ok := harnessx.DataAs[Result](result)
+
+	obsFindings := observationFindings(check, result.Observations, pr, ok)
+
 	if !ok {
 		if !result.Skipped {
 			if len(obsFindings) > 0 {
@@ -102,20 +106,12 @@ func (r *Reporter) OnCheckComplete(result harnessx.Result) {
 	}
 
 	if pr.Name == "" {
-		pr.Name = def.Name
+		pr.Name = check.Name
 	}
-	pr.CVSSVector = def.CVSSVector
-	pr.CVSSScore = def.CVSSScore
-	pr.CWEID = def.CWEID
-	pr.OWASP = def.OWASP
-	pr.CAPECID = def.CAPECID
-	pr.Tags = def.Tags
-	pr.DefExtra = def.Extra
-	pr.Link = def.Link
-	pr.Description = def.Description
-
 	r.mu.Lock()
-	r.results = append(r.results, pr)
+	if pr.Vulnerable {
+		r.results = append(r.results, resolvedResult{Result: pr, check: check, finding: findingOf(check, pr.FindingID)})
+	}
 	r.obsFindings = append(r.obsFindings, obsFindings...)
 	r.mu.Unlock()
 }
@@ -158,29 +154,68 @@ func references(link string) []string {
 	return []string{link}
 }
 
-func findingFromObservation(obs harnessx.Observation, def checkdef.CheckDef) reportx.Finding {
+// observationFindings converts the observations of a result, leaving out
+// those of the finding a vulnerable Result in Data already reports.
+func observationFindings(check harnessx.Check, observations []harnessx.Observation, pr Result, hasPR bool) []reportx.Finding {
+	var out []reportx.Finding
+	for _, obs := range observations {
+		finding := findingOf(check, obs.FindingID)
+		if hasPR && pr.Vulnerable && finding.ID == findingOf(check, pr.FindingID).ID {
+			continue
+		}
+		out = append(out, findingFromObservation(obs, finding))
+	}
+	return out
+}
+
+// findingOf returns the definition of id among the findings chk declares, or
+// its only finding when id is empty.
+func findingOf(chk harnessx.Check, id harnessx.FindingID) harnessx.Finding {
+	if id == "" && len(chk.Findings) == 1 {
+		return chk.Findings[0]
+	}
+	for _, f := range chk.Findings {
+		if f.ID == id {
+			return f
+		}
+	}
+	return harnessx.Finding{ID: id}
+}
+
+// classify sets the classification of finding f on rf.
+func classify(rf *reportx.Finding, f harnessx.Finding) {
+	rf.References = references(f.Link)
+	rf.CWEID = f.CWEID
+	rf.CAPECID = f.CAPECID
+	rf.OwaspTop10 = f.OWASP
+	rf.CVSS40Score = f.CVSSScore
+	rf.CVSS40Vector = f.CVSSVector
+	rf.Tags = f.Tags
+	if f.CVSSScore > 0 {
+		rf.Severity = score.Label(f.CVSSScore)
+	}
+	if f.ID != "" {
+		if rf.Extra == nil {
+			rf.Extra = map[string]string{}
+		}
+		rf.Extra["finding_id"] = string(f.ID)
+	}
+}
+
+func findingFromObservation(obs harnessx.Observation, finding harnessx.Finding) reportx.Finding {
 	f := reportx.Finding{
-		ID:           obs.Title,
-		Title:        obs.Title,
-		Description:  obs.Description,
-		References:   references(def.Link),
-		CWEID:        def.CWEID,
-		OwaspTop10:   def.OWASP,
-		CVSS40Score:  def.CVSSScore,
-		CVSS40Vector: def.CVSSVector,
-		Tags:         def.Tags,
-		Status:       reportx.StatusActive,
+		ID:          obs.Title,
+		Title:       obs.Title,
+		Description: obs.Description,
+		Status:      reportx.StatusActive,
 	}
-	if def.CVSSScore > 0 {
-		f.Severity = score.Label(def.CVSSScore)
-	}
+	classify(&f, finding)
 	if obs.Evidence != "" {
 		f.Evidence = &evidence.CustomEvidence{Data: map[string]any{"evidence": obs.Evidence}}
 	}
-	if def.CAPECID != "" || len(obs.Metadata) > 0 {
-		f.Extra = map[string]string{}
-		if def.CAPECID != "" {
-			f.Extra["capec_id"] = def.CAPECID
+	if len(obs.Metadata) > 0 {
+		if f.Extra == nil {
+			f.Extra = map[string]string{}
 		}
 		for k, v := range obs.Metadata {
 			f.Extra[k] = v
@@ -189,8 +224,35 @@ func findingFromObservation(obs harnessx.Observation, def checkdef.CheckDef) rep
 	return f
 }
 
-func (r *Reporter) OnScanComplete(_ harnessx.ScanSummary) {
+// cleanFindings lists, as mitigated findings, the finding types the scan
+// tested without observing them, so a report shows what was tested and found
+// nothing.
+func cleanFindings(coverage []harnessx.FindingCoverage) []reportx.Finding {
+	var out []reportx.Finding
+	for _, c := range coverage {
+		if c.Status != harnessx.FindingClean {
+			continue
+		}
+		f := reportx.Finding{
+			ID:          string(c.Finding.ID),
+			Title:       cmp.Or(c.Finding.Name, string(c.Finding.ID)),
+			Description: c.Finding.Description,
+			Status:      reportx.StatusMitigated,
+		}
+		classify(&f, c.Finding)
+		checks := make([]string, len(c.Checks))
+		for i, id := range c.Checks {
+			checks[i] = string(id)
+		}
+		f.Extra["checks"] = strings.Join(checks, ",")
+		out = append(out, f)
+	}
+	return out
+}
+
+func (r *Reporter) OnScanComplete(summary harnessx.ScanSummary) {
 	r.mu.Lock()
+	r.clean = cleanFindings(summary.Coverage)
 	target := r.target
 	results := r.results
 	obsFindings := r.obsFindings
@@ -212,25 +274,23 @@ func (r *Reporter) Err() error {
 	return r.err
 }
 
+type resolvedResult struct {
+	Result
+	check   harnessx.Check
+	finding harnessx.Finding
+}
+
 // findingFromResult converts a vulnerable Result into a reportx.Finding.
-func findingFromResult(pr Result, target string) reportx.Finding {
+func findingFromResult(pr resolvedResult, target string) reportx.Finding {
 	f := reportx.Finding{
-		ID:           pr.Name,
-		Title:        pr.Name,
-		Description:  pr.Description,
-		URL:          target,
-		References:   references(pr.Link),
-		CWEID:        pr.CWEID,
-		OwaspTop10:   pr.OWASP,
-		CVSS40Score:  pr.CVSSScore,
-		CVSS40Vector: pr.CVSSVector,
-		Tags:         pr.Tags,
-		Status:       resultStatus(pr),
-		Parameter:    pr.Payload,
+		ID:          pr.Name,
+		Title:       pr.Name,
+		Description: cmp.Or(pr.finding.Description, pr.check.Description),
+		URL:         target,
+		Status:      reportx.StatusActive,
+		Parameter:   pr.Payload,
 	}
-	if pr.CVSSScore > 0 {
-		f.Severity = score.Label(pr.CVSSScore)
-	}
+	classify(&f, pr.finding)
 
 	ev := &evidence.HTTPEvidence{}
 	if pr.Status != 0 {
@@ -240,17 +300,11 @@ func findingFromResult(pr Result, target string) reportx.Finding {
 	}
 	f.Evidence = ev
 
-	if pr.Extra != "" || pr.CAPECID != "" || len(pr.DefExtra) > 0 {
-		f.Extra = map[string]string{}
-		if pr.Extra != "" {
-			f.Extra["detail"] = pr.Extra
+	if pr.Extra != "" {
+		if f.Extra == nil {
+			f.Extra = map[string]string{}
 		}
-		if pr.CAPECID != "" {
-			f.Extra["capec_id"] = pr.CAPECID
-		}
-		for k, v := range pr.DefExtra {
-			f.Extra[k] = fmt.Sprint(v)
-		}
+		f.Extra["detail"] = pr.Extra
 	}
 	return f
 }
@@ -259,8 +313,15 @@ func findingFromResult(pr Result, target string) reportx.Finding {
 // writes/sends it. Every finding, vulnerable or not, is part of the report;
 // stdout is the one exception, where only vulnerable findings are shown
 // unless Config.ShowAllFindings is set.
-func (r *Reporter) build(ctx context.Context, target string, results []Result, obsFindings []reportx.Finding) error {
+func (r *Reporter) build(ctx context.Context, target string, results []resolvedResult, obsFindings []reportx.Finding) error {
 	findings, vulnerable := mergeFindings(obsFindings, results, target)
+	r.mu.Lock()
+	for _, f := range r.clean {
+		f.URL = target
+		findings = append(findings, f)
+		vulnerable = append(vulnerable, false)
+	}
+	r.mu.Unlock()
 
 	r.mu.Lock()
 	scanErrors := append([]reportx.ScanError(nil), r.scanErrors...)
@@ -292,21 +353,9 @@ func (r *Reporter) build(ctx context.Context, target string, results []Result, o
 	return r.deliverVulnerableOnly(ctx, report, vulnerable)
 }
 
-// resultStatus tells report consumers which findings are real: a check that
-// found the target vulnerable is active, one that ran without finding it
-// vulnerable is mitigated. Without this, every check in a report file would
-// read as an active finding.
-func resultStatus(pr Result) reportx.Status {
-	if pr.Vulnerable {
-		return reportx.StatusActive
-	}
-	return reportx.StatusMitigated
-}
-
-// mergeFindings turns observations and check results into findings, along
-// with whether each one is vulnerable. Skipped checks were not tested, so
-// they are not findings: the report's coverage already counts them.
-func mergeFindings(obsFindings []reportx.Finding, results []Result, target string) ([]reportx.Finding, []bool) {
+// mergeFindings turns observations and vulnerable check results into
+// findings, along with whether each one is vulnerable.
+func mergeFindings(obsFindings []reportx.Finding, results []resolvedResult, target string) ([]reportx.Finding, []bool) {
 	findings := append([]reportx.Finding{}, obsFindings...)
 	vulnerable := make([]bool, len(obsFindings))
 	for i := range vulnerable {
@@ -314,11 +363,8 @@ func mergeFindings(obsFindings []reportx.Finding, results []Result, target strin
 		findings[i].URL = target
 	}
 	for _, pr := range results {
-		if pr.Skipped {
-			continue
-		}
 		findings = append(findings, findingFromResult(pr, target))
-		vulnerable = append(vulnerable, pr.Vulnerable)
+		vulnerable = append(vulnerable, true)
 	}
 	return findings, vulnerable
 }
