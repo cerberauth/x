@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cerberauth/harnessx"
 	"github.com/cerberauth/reportx"
 	"github.com/cerberauth/reportx/evidence"
 	"github.com/cerberauth/reportx/score"
@@ -63,24 +64,26 @@ func TestBuild_EveryFindingOnNonStdoutSink(t *testing.T) {
 		Sinks:       []Sink{{Formatter: mFormatter, Writer: &buf}},
 	}}
 
-	results := []Result{
+	results := []resolvedResult{
 		{
-			Name:        "CheckVulnerable",
-			Payload:     "vulnerable-payload",
-			Status:      200,
-			Vulnerable:  true,
-			CVSSScore:   7.5,
-			CVSSVector:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
-			CWEID:       "CWE-79",
-			Extra:       "some extra detail",
-			Description: "vulnerable desc",
-			Link:        "https://example.com/cwe-79",
-		},
-		{
-			Name:       "CheckNotVulnerable",
-			Vulnerable: false,
+			Result: Result{
+				Name:       "CheckVulnerable",
+				Payload:    "vulnerable-payload",
+				Status:     200,
+				Vulnerable: true,
+				Extra:      "some extra detail",
+			},
+			finding: harnessx.Finding{
+				ID:          "xss",
+				CVSSScore:   7.5,
+				CVSSVector:  "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+				CWEID:       "CWE-79",
+				Description: "vulnerable desc",
+				Link:        "https://example.com/cwe-79",
+			},
 		},
 	}
+	r.clean = cleanFindings([]harnessx.FindingCoverage{{Finding: harnessx.Finding{ID: "sqli", Name: "SQL Injection", CWEID: "CWE-89"}, Status: harnessx.FindingClean, Checks: []harnessx.CheckID{"CheckNotVulnerable"}}})
 
 	err := r.build(context.Background(), "http://target-domain.com", results, nil)
 	require.NoError(t, err)
@@ -107,7 +110,7 @@ func TestBuild_EveryFindingOnNonStdoutSink(t *testing.T) {
 	assert.Equal(t, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N", f.CVSS40Vector)
 	assert.Equal(t, reportx.StatusActive, f.Status)
 	assert.Equal(t, "vulnerable-payload", f.Parameter)
-	assert.Equal(t, map[string]string{"detail": "some extra detail"}, f.Extra)
+	assert.Equal(t, map[string]string{"detail": "some extra detail", "finding_id": "xss"}, f.Extra)
 
 	assert.Equal(t, score.Label(7.5), f.Severity)
 
@@ -118,10 +121,13 @@ func TestBuild_EveryFindingOnNonStdoutSink(t *testing.T) {
 	assert.Equal(t, "http://target-domain.com", ev.RequestURL)
 	assert.Equal(t, 200, ev.ResponseStatus)
 
-	// The check that ran without finding a vulnerability is marked as such.
+	// A finding type tested without being observed is listed as mitigated.
 	notVulnerable := mFormatter.report.Findings[1]
-	assert.Equal(t, "CheckNotVulnerable", notVulnerable.ID)
+	assert.Equal(t, "sqli", notVulnerable.ID)
+	assert.Equal(t, "SQL Injection", notVulnerable.Title)
+	assert.Equal(t, "CWE-89", notVulnerable.CWEID)
 	assert.Equal(t, reportx.StatusMitigated, notVulnerable.Status)
+	assert.Equal(t, "CheckNotVulnerable", notVulnerable.Extra["checks"])
 }
 
 func TestBuild_SkippedChecksAreNotFindings(t *testing.T) {
@@ -133,10 +139,8 @@ func TestBuild_SkippedChecksAreNotFindings(t *testing.T) {
 		Sinks:    []Sink{{Formatter: mFormatter, Writer: &buf}},
 	}}
 
-	results := []Result{
-		{Name: "CheckVulnerable", Vulnerable: true},
-		{Name: "CheckSkipped", Skipped: true, SkipReason: "no public key provided"},
-	}
+	results := []resolvedResult{{Result: Result{Name: "CheckVulnerable", Vulnerable: true}}}
+	r.clean = cleanFindings([]harnessx.FindingCoverage{{Finding: harnessx.Finding{ID: "skipped"}, Status: harnessx.FindingNotTested, Reason: harnessx.NotTestedSkipped}})
 
 	err := r.build(context.Background(), "", results, nil)
 	require.NoError(t, err)
@@ -156,13 +160,7 @@ func TestBuild_OfflineTarget(t *testing.T) {
 		Sinks:       []Sink{{Formatter: mFormatter, Writer: &buf}},
 	}}
 
-	results := []Result{
-		{
-			Name:       "CheckVulnerable",
-			Vulnerable: true,
-			CVSSScore:  0, // no severity or status mapped
-		},
-	}
+	results := []resolvedResult{{Result: Result{Name: "CheckVulnerable", Vulnerable: true}}}
 
 	err := r.build(context.Background(), "", results, nil)
 	require.NoError(t, err)
@@ -279,10 +277,8 @@ func TestBuild_StdoutOnlyVulnerableByDefault(t *testing.T) {
 		},
 	}}
 
-	results := []Result{
-		{Name: "CheckVulnerable", Vulnerable: true},
-		{Name: "CheckNotVulnerable", Vulnerable: false},
-	}
+	results := []resolvedResult{{Result: Result{Name: "CheckVulnerable", Vulnerable: true}}}
+	r.clean = cleanFindings([]harnessx.FindingCoverage{{Finding: harnessx.Finding{ID: "clean"}, Status: harnessx.FindingClean}})
 
 	err := r.build(context.Background(), "", results, nil)
 	require.NoError(t, err)
@@ -308,10 +304,8 @@ func TestBuild_ShowAllFindingsIncludesEverythingOnStdout(t *testing.T) {
 		Sinks:           []Sink{{Formatter: stdoutFormatter, Writer: os.Stdout}},
 	}}
 
-	results := []Result{
-		{Name: "CheckVulnerable", Vulnerable: true},
-		{Name: "CheckNotVulnerable", Vulnerable: false},
-	}
+	results := []resolvedResult{{Result: Result{Name: "CheckVulnerable", Vulnerable: true}}}
+	r.clean = cleanFindings([]harnessx.FindingCoverage{{Finding: harnessx.Finding{ID: "clean"}, Status: harnessx.FindingClean}})
 
 	err := r.build(context.Background(), "", results, nil)
 	require.NoError(t, err)

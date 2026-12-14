@@ -100,3 +100,30 @@ func TestScanMetrics_ReportsCheckDuration(t *testing.T) {
 		t.Error("expected a skipped check not to be timed")
 	}
 }
+
+func TestScanMetrics_ReportsFindingMetrics(t *testing.T) {
+	isolateArgvioEnv(t)
+	finding := harnessx.Finding{ID: "jwt-alg-none", CVSSScore: 9.3}
+	metrics, _ := collect(t, func(ctx context.Context) {
+		r := scanmetrics.New(ctx, scanmetrics.Config{Checks: []harnessx.Check{{ID: "algnone", Findings: []harnessx.Finding{finding}}}})
+		r.OnCheckComplete(harnessx.Result{
+			CheckID:      "algnone",
+			Requests:     3,
+			ShortCircuit: harnessx.ShortCircuitWouldSkipMissed,
+			Observations: []harnessx.Observation{{FindingID: finding.ID, Title: "secret-evidence"}},
+			Findings:     []harnessx.FindingResult{{FindingID: finding.ID, Status: harnessx.FindingFound}},
+		})
+		r.OnScanComplete(harnessx.ScanSummary{})
+	})
+	for _, want := range []string{
+		scanmetrics.MetricFindingTested, scanmetrics.MetricFindingFound, scanmetrics.MetricFindingResults,
+		scanmetrics.MetricCheckRequests, scanmetrics.MetricShortCircuit, "jwt-alg-none", "would-skip-missed",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("expected %q in the metrics sent", want)
+		}
+	}
+	if strings.Contains(metrics, "secret-evidence") {
+		t.Error("expected observation text never to be sent")
+	}
+}
