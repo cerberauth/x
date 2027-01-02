@@ -36,6 +36,10 @@
 //     checks would have cost, measured in shadow mode, declared when skipped.
 //   - scan.budget-excluded (counter, dims: check): checks left out by a budget.
 //
+// Each reported check is also recorded once as a step of the running command
+// (argvio.Client.RecordStep), with its status, duration, runs, requests and
+// the findings it tested, whatever the number of resources or scans it ran on.
+//
 // The short-circuit mode and the use of a budget are recorded as features.
 // Only identifiers chosen in code are sent: check and finding IDs, statuses
 // and severities, never a target, a resource, an observation's text or
@@ -114,6 +118,12 @@ type Config struct {
 	// back to the default: one per observation, plus one for a vulnerable
 	// harnessreport.Result without an observation of its finding.
 	CountFindings func(harnessx.Result) (n int, ok bool)
+
+	// ErrorReason, if set, names the class of a check's error, sent as the
+	// reason of its step. It must return an identifier fixed in code, never
+	// the error's message. By default only timeouts and cancellations are
+	// named.
+	ErrorReason func(error) string
 }
 
 type sink interface {
@@ -121,6 +131,7 @@ type sink interface {
 	value(name string, v float64, dims ...string)
 	duration(name string, d time.Duration, dims ...string)
 	feature(name string)
+	step(s argvio.Step)
 }
 
 // Reporter implements harnessx.Reporter.
@@ -132,6 +143,7 @@ type Reporter struct {
 
 	mu         sync.Mutex
 	bySeverity map[string]int
+	steps      stepSet
 }
 
 // New returns a Reporter ready to be registered with harnessx.WithReporters.
@@ -140,7 +152,7 @@ func New(ctx context.Context, cfg Config) *Reporter {
 	for _, c := range cfg.Checks {
 		checks[c.ID] = c
 	}
-	return &Reporter{ctx: ctx, cfg: cfg, checks: checks, out: argvioSink{ctx}, bySeverity: map[string]int{}}
+	return &Reporter{ctx: ctx, cfg: cfg, checks: checks, out: argvioSink{ctx}, bySeverity: map[string]int{}, steps: stepSet{}}
 }
 
 func (r *Reporter) OnScanStart(harnessx.Target, int) {
@@ -174,6 +186,7 @@ func (r *Reporter) OnCheckComplete(result harnessx.Result) {
 		r.mu.Unlock()
 	}
 
+	r.addToStep(check, status, result)
 	r.recordFindings(check, result)
 	r.recordShortCircuit(check, result, id)
 	if result.Skipped && result.SkipReason == harnessx.SkipReasonOverBudget {
@@ -225,6 +238,8 @@ func (r *Reporter) OnScanComplete(summary harnessx.ScanSummary) {
 	if summary.Budget > 0 {
 		r.out.feature("scan.budget")
 	}
+
+	r.completeSteps()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -403,6 +418,10 @@ func (s argvioSink) value(name string, v float64, dims ...string) {
 
 func (s argvioSink) duration(name string, d time.Duration, dims ...string) {
 	durations[name].Record(s.ctx, d, dims...)
+}
+
+func (s argvioSink) step(step argvio.Step) {
+	argvio.Default().RecordStep(s.ctx, step)
 }
 
 func (s argvioSink) feature(name string) {

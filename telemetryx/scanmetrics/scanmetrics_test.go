@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cerberauth/harnessx"
+	"github.com/getargvio/argvio-go"
 	"gopkg.in/yaml.v3"
 
 	"github.com/cerberauth/x/reportx/harnessreport"
@@ -21,6 +22,7 @@ type fakeSink struct {
 	counts   map[string]int64
 	values   map[string]float64
 	features []string
+	steps    []argvio.Step
 }
 
 func newFakeSink() *fakeSink {
@@ -49,6 +51,10 @@ func (s *fakeSink) duration(name string, d time.Duration, dims ...string) {
 
 func (s *fakeSink) feature(name string) {
 	s.features = append(s.features, name)
+}
+
+func (s *fakeSink) step(step argvio.Step) {
+	s.steps = append(s.steps, step)
 }
 
 func newReporter(cfg Config) (*Reporter, *fakeSink) {
