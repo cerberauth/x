@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/cerberauth/reportx"
 	"github.com/cerberauth/reportx/enrich"
 	"github.com/cerberauth/reportx/evidence"
+	"github.com/cerberauth/reportx/format"
 	"github.com/cerberauth/reportx/score"
 )
 
@@ -35,6 +37,15 @@ type Config struct {
 	// than stdout (files, HTTP transports, ...) always receive every
 	// finding regardless of this flag.
 	ShowAllFindings bool
+
+	// MinConfidence hides the findings less certain than it from the terminal
+	// view on stdout, followed by a note saying how many. Every other output
+	// gets every finding, and so does a machine-readable format on stdout.
+	MinConfidence reportx.Confidence
+
+	// RedactOptions adds to the credentials masked in the evidence, such as
+	// the values the scan sends in a custom header.
+	RedactOptions []enrich.RedactOption
 
 	// Checks are the scan's checks, for their names and the classification
 	// of the findings they report.
@@ -91,7 +102,7 @@ func (r *Reporter) OnCheckComplete(result harnessx.Result) {
 	check := r.checks[result.CheckID]
 	pr, ok := harnessx.DataAs[Result](result)
 
-	obsFindings := observationFindings(check, result.Observations, pr, ok)
+	obsFindings := observationFindings(check, result.Observations, pr, ok, r.cfg.RedactOptions...)
 
 	if !ok {
 		if !result.Skipped {
@@ -156,18 +167,19 @@ func references(link string) []string {
 
 // observationFindings converts the observations of a result, leaving out
 // those of the finding a vulnerable Result in Data already reports.
-func observationFindings(check harnessx.Check, observations []harnessx.Observation, pr Result, hasPR bool) []reportx.Finding {
+func observationFindings(check harnessx.Check, observations []harnessx.Observation, pr Result, hasPR bool, redact ...enrich.RedactOption) []reportx.Finding {
 	var out []reportx.Finding
 	for _, obs := range observations {
 		if obs.Informational {
-			out = append(out, findingFromObservation(obs, harnessx.Finding{}))
+			out = append(out, findingFromObservation(obs, harnessx.Finding{}, redact...))
 			continue
 		}
 		finding := findingOf(check, obs.FindingID)
 		if hasPR && pr.Vulnerable && finding.ID == findingOf(check, pr.FindingID).ID {
 			continue
 		}
-		out = append(out, findingFromObservation(obs, finding))
+		obs.Confidence = cmp.Or(obs.Confidence, check.Confidence)
+		out = append(out, findingFromObservation(obs, finding, redact...))
 	}
 	return out
 }
@@ -206,18 +218,21 @@ func classify(rf *reportx.Finding, f harnessx.Finding) {
 	}
 }
 
-func findingFromObservation(obs harnessx.Observation, finding harnessx.Finding) reportx.Finding {
+func findingFromObservation(obs harnessx.Observation, finding harnessx.Finding, redact ...enrich.RedactOption) reportx.Finding {
 	f := reportx.Finding{
 		ID:          obs.Title,
 		Title:       obs.Title,
 		Description: obs.Description,
 		Status:      reportx.StatusActive,
+		Confidence:  reportx.Confidence(obs.Confidence),
 	}
 	classify(&f, finding)
 	if obs.Informational {
 		f.Severity = reportx.SeverityInfo
 	}
-	if obs.Evidence != "" {
+	if ev := Evidence(obs.Evidence, obs.Exchange, obs.Baseline, redact...); ev != nil {
+		f.Evidence = ev
+	} else if obs.Evidence != "" {
 		f.Evidence = &evidence.CustomEvidence{Data: map[string]any{"evidence": obs.Evidence}}
 	}
 	if len(obs.Metadata) > 0 {
@@ -288,7 +303,7 @@ type resolvedResult struct {
 }
 
 // findingFromResult converts a vulnerable Result into a reportx.Finding.
-func findingFromResult(pr resolvedResult, target string) reportx.Finding {
+func findingFromResult(pr resolvedResult, target string, redact ...enrich.RedactOption) reportx.Finding {
 	f := reportx.Finding{
 		ID:          pr.Name,
 		Title:       pr.Name,
@@ -296,6 +311,7 @@ func findingFromResult(pr resolvedResult, target string) reportx.Finding {
 		URL:         target,
 		Status:      reportx.StatusActive,
 		Parameter:   pr.Payload,
+		Confidence:  reportx.Confidence(cmp.Or(pr.Confidence, pr.check.Confidence)),
 	}
 	classify(&f, pr.finding)
 
@@ -306,6 +322,9 @@ func findingFromResult(pr resolvedResult, target string) reportx.Finding {
 		ev.ResponseStatus = pr.Status
 	}
 	f.Evidence = ev
+	if exchanged := Evidence("", pr.Exchange, pr.Baseline, redact...); exchanged != nil {
+		f.Evidence = exchanged
+	}
 
 	if pr.Extra != "" {
 		if f.Extra == nil {
@@ -321,7 +340,7 @@ func findingFromResult(pr resolvedResult, target string) reportx.Finding {
 // stdout is the one exception, where only vulnerable findings are shown
 // unless Config.ShowAllFindings is set.
 func (r *Reporter) build(ctx context.Context, target string, results []resolvedResult, obsFindings []reportx.Finding) error {
-	findings, vulnerable := mergeFindings(obsFindings, results, target)
+	findings, vulnerable := mergeFindings(obsFindings, results, target, r.cfg.RedactOptions...)
 	r.mu.Lock()
 	for _, f := range r.clean {
 		f.URL = target
@@ -353,16 +372,12 @@ func (r *Reporter) build(ctx context.Context, target string, results []resolvedR
 		return err
 	}
 
-	if r.cfg.ShowAllFindings {
-		return report.DeliverAll(ctx, r.cfg.Sinks)
-	}
-
-	return r.deliverVulnerableOnly(ctx, report, vulnerable)
+	return r.deliver(ctx, report, vulnerable)
 }
 
 // mergeFindings turns observations and vulnerable check results into
 // findings, along with whether each one is vulnerable.
-func mergeFindings(obsFindings []reportx.Finding, results []resolvedResult, target string) ([]reportx.Finding, []bool) {
+func mergeFindings(obsFindings []reportx.Finding, results []resolvedResult, target string, redact ...enrich.RedactOption) ([]reportx.Finding, []bool) {
 	findings := append([]reportx.Finding{}, obsFindings...)
 	vulnerable := make([]bool, len(obsFindings))
 	for i := range vulnerable {
@@ -370,32 +385,69 @@ func mergeFindings(obsFindings []reportx.Finding, results []resolvedResult, targ
 		findings[i].URL = target
 	}
 	for _, pr := range results {
-		findings = append(findings, findingFromResult(pr, target))
+		findings = append(findings, findingFromResult(pr, target, redact...))
 		vulnerable = append(vulnerable, true)
 	}
 	return findings, vulnerable
 }
 
-func (r *Reporter) deliverVulnerableOnly(ctx context.Context, report *reportx.Report, vulnerable []bool) error {
-	vulnOnly := *report
-	vulnOnly.Findings = nil
-	for i, f := range report.Findings {
-		if vulnerable[i] {
-			vulnOnly.Findings = append(vulnOnly.Findings, f)
+// deliver sends report to every sink, narrowing what stdout shows.
+func (r *Reporter) deliver(ctx context.Context, report *reportx.Report, vulnerable []bool) error {
+	stdout := report
+	if !r.cfg.ShowAllFindings {
+		vulnOnly := *report
+		vulnOnly.Findings = nil
+		for i, f := range report.Findings {
+			if vulnerable[i] {
+				vulnOnly.Findings = append(vulnOnly.Findings, f)
+			}
 		}
+		stdout = &vulnOnly
 	}
 
 	var errs []error
 	for _, s := range r.cfg.Sinks {
-		rep := report
+		rep, hidden := report, 0
 		if isStdout(s) {
-			rep = &vulnOnly
+			rep = stdout
+			if isTerminal(s) {
+				rep, hidden = TerminalView(rep, r.cfg.MinConfidence)
+			}
 		}
 		if err := rep.DeliverAll(ctx, []Sink{s}); err != nil {
 			errs = append(errs, err)
 		}
+		if hidden > 0 {
+			if _, err := fmt.Fprintln(s.Writer, HiddenNotice(hidden, r.cfg.MinConfidence)); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// TerminalView returns report without the findings less certain than minimum,
+// and how many were left out.
+func TerminalView(report *reportx.Report, minimum reportx.Confidence) (*reportx.Report, int) {
+	view := *report
+	view.Findings = report.FindingsAtLeast(minimum)
+	return &view, len(report.Findings) - len(view.Findings)
+}
+
+// HiddenNotice tells the terminal user that hidden findings below minimum were
+// left out, and how to show them.
+func HiddenNotice(hidden int, minimum reportx.Confidence) string {
+	noun := "findings"
+	if hidden == 1 {
+		noun = "finding"
+	}
+	return fmt.Sprintf("%d %s below %s confidence hidden, show with --min-confidence %s", hidden, noun, minimum, reportx.ConfidenceTentative)
+}
+
+// isTerminal reports whether s renders the terminal view. It goes by media
+// type, so that a tool's wrapper around the terminal formatter counts too.
+func isTerminal(s Sink) bool {
+	return s.Formatter.MediaType() == format.NewTerminalFormatter().MediaType()
 }
 
 // isStdout reports whether s writes directly to stdout - the one sink whose

@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"strings"
@@ -106,6 +107,7 @@ func (c Catalog) renderCheck(chk Check, st styler) (string, []Ref) {
 	} else {
 		d.field("Severity", fmt.Sprintf("up to %s (CVSS %.1f)", st.sev(chk.Severity), chk.CVSSScore))
 	}
+	d.field("Confidence", chk.Confidence)
 	d.field("Cost", costText(chk))
 	d.field("Notes", notesText(chk))
 	d.field("Tags", strings.Join(chk.Tags, ", "))
@@ -169,7 +171,7 @@ func writeFindingTable(w io.Writer, findings []Finding) error {
 
 func writeCheckTable(w io.Writer, checks []Check) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSEVERITY\tCOST\tFINDINGS\tNAME")
+	fmt.Fprintln(tw, "ID\tSEVERITY\tCONFIDENCE\tCOST\tFINDINGS\tNAME")
 	for _, c := range checks {
 		sev := "-"
 		if !c.Reconnaissance() {
@@ -182,7 +184,8 @@ func writeCheckTable(w io.Writer, checks []Check) error {
 		if c.Intrusive {
 			cost += ",intrusive"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", c.ID, sev, cost, len(c.Findings), c.Name)
+		confidence := cmp.Or(c.Confidence, "-")
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n", c.ID, sev, confidence, cost, len(c.Findings), c.Name)
 	}
 	return tw.Flush()
 }

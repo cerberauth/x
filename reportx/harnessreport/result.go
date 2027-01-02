@@ -15,6 +15,12 @@ type Result struct {
 	SkipReason string
 	Extra      string
 	FindingID  harnessx.FindingID
+	// Confidence overrides the check's default for this result.
+	Confidence harnessx.Confidence
+	// Exchange is the decisive request and response, and Baseline the one it
+	// was compared to.
+	Exchange *harnessx.Exchange
+	Baseline *harnessx.Exchange
 }
 
 // HarnessResult returns pr as the Data of a harnessx.Result, with an
@@ -23,7 +29,7 @@ type Result struct {
 func (pr Result) HarnessResult() harnessx.Result {
 	r := harnessx.Result{Data: pr, Err: pr.Err, Skipped: pr.Skipped, SkipReason: pr.SkipReason}
 	if pr.Vulnerable {
-		r.Observations = []harnessx.Observation{{FindingID: pr.FindingID, Title: pr.Name, Description: pr.Extra}}
+		r.Observations = []harnessx.Observation{{FindingID: pr.FindingID, Title: pr.Name, Description: pr.Extra, Confidence: pr.Confidence, Exchange: pr.Exchange, Baseline: pr.Baseline}}
 	}
 	return r
 }
