@@ -12,6 +12,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/otel"
+
+	"github.com/cerberauth/x/telemetryx/internal/commandend"
 )
 
 const (
@@ -80,7 +82,12 @@ func Instrument(root *cobra.Command, version, apiKey string, opts ...InstrumentO
 	// New always returns a usable client, degraded to a no-op on error.
 	client, _ := argvioNew(apiKey, root.Name(), version, argvioOpts...)
 	argvioClient = client
-	cobrasdk.InstrumentCobra(root, client, cobrasdk.WithErrorClassification(cfg.classifier))
+	endCommands(root)
+	commandend.SetInstrumented(true)
+	cobrasdk.InstrumentCobra(root, client,
+		cobrasdk.WithErrorClassification(cfg.classifier),
+		cobrasdk.WithOutcome(cfg.outcome),
+	)
 
 	return func(ctx context.Context) error {
 		return client.Shutdown(ctx)
@@ -93,6 +100,7 @@ type InstrumentOption func(*instrumentConfig)
 type instrumentConfig struct {
 	classifier Classifier
 	sessionOpt []argvio.Option
+	outcome    func(cobrasdk.Exit) argvio.CommandOutcome
 }
 
 // errUnavailable is what a lazy session callback panics with to leave its
@@ -157,6 +165,47 @@ func WithClassifier(f Classifier) InstrumentOption {
 	}
 }
 
+// WithOutcome decides which runs failed, for a CLI whose non-zero exit codes
+// are not all failures, such as a scanner reporting that it found something. f
+// is given the command, its exit code and the error it returned or passed to
+// Fatal, nil after Exit. A run f calls argvio.CommandSuccess records no error,
+// and its exit code is reported as it is. Without this option, and when f
+// returns argvio.CommandOutcomeByExitCode, any non-zero exit code is a failure.
+//
+//	telemetryx.WithOutcome(func(e cobrasdk.Exit) argvio.CommandOutcome {
+//	    if e.Command.Name() == "scan" && e.Code == 1 && e.Err == nil {
+//	        return argvio.CommandSuccess
+//	    }
+//	    return argvio.CommandOutcomeByExitCode
+//	})
+func WithOutcome(f func(cobrasdk.Exit) argvio.CommandOutcome) InstrumentOption {
+	return func(c *instrumentConfig) {
+		if f != nil {
+			c.outcome = f
+		}
+	}
+}
+
+func endCommands(cmd *cobra.Command) {
+	switch {
+	case cmd.RunE != nil:
+		inner := cmd.RunE
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			defer commandend.Run()
+			return inner(c, args)
+		}
+	case cmd.Run != nil:
+		inner := cmd.Run
+		cmd.Run = func(c *cobra.Command, args []string) {
+			defer commandend.Run()
+			inner(c, args)
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		endCommands(sub)
+	}
+}
+
 // argvioClient is the client Instrument set up, for Exit.
 var argvioClient *argvio.Client
 
@@ -185,6 +234,7 @@ func Fatal(cmd *cobra.Command, v ...any) {
 }
 
 func exit(cmd *cobra.Command, err error, code int) {
+	commandend.Run()
 	if err != nil {
 		cobrasdk.RecordExitError(cmd, argvioClient, err, code)
 	} else {
