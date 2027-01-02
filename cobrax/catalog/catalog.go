@@ -21,6 +21,7 @@ type Check struct {
 	Tags        []string `json:"tags,omitempty"`
 	DependsOn   []string `json:"depends_on,omitempty"`
 	Findings    []string `json:"findings,omitempty"`
+	Confidence  string   `json:"confidence,omitempty"`
 	Requests    int      `json:"requests,omitempty"`
 	Weight      string   `json:"weight,omitempty"`
 	Intrusive   bool     `json:"intrusive,omitempty"`
@@ -116,6 +117,7 @@ func (b *builder) check(c harnessx.Check) Check {
 		Name:        c.Name,
 		Description: c.Description,
 		Tags:        slices.Clone(c.Tags),
+		Confidence:  string(c.Confidence),
 		Requests:    c.Cost.Requests,
 		Weight:      string(c.Cost.Weight),
 		Intrusive:   c.Intrusive,
