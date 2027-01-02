@@ -6,8 +6,8 @@ require (
 	charm.land/bubbles/v2 v2.2.2
 	charm.land/bubbletea/v2 v2.4.1
 	charm.land/lipgloss/v2 v2.1.1
-	github.com/cerberauth/harnessx v0.7.1
-	github.com/cerberauth/reportx v0.5.0
+	github.com/cerberauth/harnessx v0.7.2
+	github.com/cerberauth/reportx v0.6.0
 	github.com/charmbracelet/x/term v0.2.2
 	github.com/getargvio/argvio-go v0.7.0
 	github.com/spf13/cobra v1.10.2
